@@ -1,0 +1,8 @@
+mysql-connector-python
+python-dotenv
+pandas
+openpyxl
+sentence-transformers
+filelock
+gspread 
+google-auth
