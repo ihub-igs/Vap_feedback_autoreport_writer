@@ -6,3 +6,5 @@
 credentials/
 ## Archivos de configuración de Google Cloud
 google_service_account.json
+
+ultima_sincronizacion_exitosa.txt
