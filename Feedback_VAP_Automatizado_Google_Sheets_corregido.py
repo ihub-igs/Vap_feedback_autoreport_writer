@@ -55,7 +55,7 @@ RESULTS_DIR = PROJECT_DIR / "results"
 # Cuando es False, no se crean archivos XLSX en la máquina. Google Sheets
 # seguirá actualizándose y los DataFrames continuarán procesándose en memoria.
 # Cámbialo a True si necesitas los tres respaldos locales.
-SAVE_LOCAL_RESULTS = True
+SAVE_LOCAL_RESULTS = False
 
 # Punto de control incremental. Para la primera ejecución, crea manualmente
 # este TXT con una fecha como: 2026-07-13 o 2026-07-13 00:00:00
@@ -135,8 +135,9 @@ DB_CONNECT_MAX_DELAY_SECONDS = 30
 DB_CONNECT_TIMEOUT_SECONDS = 20
 
 # Configuración de la primera etapa: conservar registros únicos.
+RETRAINING_ID_COLUMN = "_call_feedback_retraining_id"
 UNIQUE_COLUMN = "name"
-IGNORED_COLUMNS = ["name_agent"]
+IGNORED_COLUMNS = ["name_agent", RETRAINING_ID_COLUMN]
 
 RAW_QUERY_OUTPUT_SHEET = "consulta_bruta"
 FILTERED_OUTPUT_SHEET = "unicos_mejor_registro"
@@ -174,6 +175,7 @@ PERFECT_SIMILARITY_THRESHOLD = 1.00
 # Las fechas se envían como parámetros; no se concatenan dentro del SQL.
 REPORT_QUERY = """
 SELECT
+    cfr.id AS _call_feedback_retraining_id,
     mc.country,
     mc.sponsor,
     mc.campaign,
@@ -483,6 +485,72 @@ def fetch_report_dataframe(
         ).dt.strftime("%Y-%m-%d %H:%M:%S")
 
     return dataframe
+
+
+def update_semantic_similarity_in_database(
+    connection: mysql.connector.MySQLConnection,
+    dataframe: pd.DataFrame,
+) -> int:
+    """Guarda semantic_similarity en la fila original de call_feedback_retrainings."""
+
+    required_columns = [
+        RETRAINING_ID_COLUMN,
+        COL_SIMILARITY,
+    ]
+
+    missing_columns = [
+        column
+        for column in required_columns
+        if column not in dataframe.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            "Faltan columnas para actualizar semantic_similarity en MySQL: "
+            + ", ".join(missing_columns)
+        )
+
+    updates = []
+
+    for _, row in dataframe.iterrows():
+        retraining_id = row[RETRAINING_ID_COLUMN]
+
+        if pd.isna(retraining_id):
+            raise ValueError(
+                "Se encontró una fila sin id de call_feedback_retrainings."
+            )
+
+        similarity = row[COL_SIMILARITY]
+
+        similarity_value = (
+            None
+            if pd.isna(similarity)
+            else round(float(similarity), 4)
+        )
+
+        updates.append(
+            (
+                similarity_value,
+                int(retraining_id),
+            )
+        )
+
+    if not updates:
+        return 0
+
+    update_query = """
+    UPDATE call_feedback_retrainings
+    SET semantic_similarity = %s
+    WHERE id = %s;
+    """
+
+    with connection.cursor() as cursor:
+        cursor.executemany(
+            update_query,
+            updates,
+        )
+
+    return len(updates)
 
 
 def save_dataframe_to_excel(
@@ -2602,6 +2670,7 @@ def run_incremental_pipeline(arguments: argparse.Namespace) -> None:
 
         print("ETAPA 3/5 - Calculando similitud semántica...")
         required_columns = [
+            RETRAINING_ID_COLUMN,
             COL_TEXT_RETRAINING,
             COL_FEEDBACK,
             COL_MAC_PHRASE,
@@ -2671,6 +2740,32 @@ def run_incremental_pipeline(arguments: argparse.Namespace) -> None:
             df_result[COL_SIMILARITY].apply(classify_similarity)
         )
 
+        print("Guardando semantic_similarity en MySQL...")
+
+        connection = connect_to_database(database_config)
+        connection.autocommit = False
+
+        try:
+            updated_rows = update_semantic_similarity_in_database(
+                connection=connection,
+                dataframe=df_result,
+            )
+
+            connection.commit()
+
+        except Exception:
+            connection.rollback()
+            raise
+
+        finally:
+            connection.close()
+            print("Conexión a MySQL cerrada.")
+
+        print(
+            "Valores de semantic_similarity enviados a MySQL: "
+            f"{updated_rows}"
+        )
+
         if SAVE_LOCAL_RESULTS:
             print("Guardando Excel local con hoja de análisis...")
             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2738,9 +2833,20 @@ def run_incremental_pipeline(arguments: argparse.Namespace) -> None:
             else "Sincronización incremental completada"
         ),
     }
+
+    df_filtered_for_google = df_filtered.drop(
+        columns=[RETRAINING_ID_COLUMN],
+        errors="ignore",
+    )
+
+    df_result_for_google = df_result.drop(
+        columns=[RETRAINING_ID_COLUMN],
+        errors="ignore",
+    )
+    
     google_result = synchronize_google_sheets(
-        df_filtered=df_filtered,
-        df_result=df_result,
+        df_filtered=df_filtered_for_google,
+        df_result=df_result_for_google,
         metadata=metadata,
         env_path=arguments.env,
     )
